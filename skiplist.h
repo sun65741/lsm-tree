@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <random>
 enum ValueType {
     kTypeDeletion = 0,  // 墓碑：标记删除
     kTypeValue    = 1,  // 正常值
@@ -38,12 +39,7 @@ private:
     {
         return CompareKeySeq(n->key, n->seq, key, seq) < 0;
     }
-    int RandomHeight() const
-    {
-        int h = 1;
-        while (h < kMaxHeight && ((rand()>>8) % 4) == 0) ++h;
-        return h;
-    }
+    int RandomHeight() const;
 public:
     SkipList():level_(1),count_(0)
     {
@@ -61,80 +57,40 @@ public:
         }
     }
     // 插入一条记录。seq 必须单调递增（由调用保证）
-    void Insert(const std::string& key, uint64_t seq, ValueType type,const std::string& value)
-    {
-        std::vector<Node*> p(kMaxHeight, head_);
-        Node* x=head_;
-        for(int i=level_-1;i>=0;--i)
-        {
-            while(x->next[i]!=nullptr&&Less(x->next[i],key,seq))
-            {
-                x=x->next[i];
-            }
-            p[i]=x;
-        }
-        int height=RandomHeight();
-        Node* n=new Node(key,seq,type,value);
-        n->next.assign(height,nullptr);
-        for(int i=0;i<height;++i)
-        {
-            n->next[i]=p[i]->next[i];
-            p[i]->next[i]=n;
-        }
-        level_=level_<height?height:level_;
-        ++count_;
-    }
+    void Insert(const std::string& key, uint64_t seq, ValueType type,const std::string& value);
     // 查找：返回 key 对应、且 seq <= snapshot
     // 命中墓碑时返回 false
-    bool Find(const std::string& key, uint64_t snapshot,std::string* value, ValueType* type = nullptr) const
-    {
-        Node* x=head_;
-        for(int i=level_-1;i>=0;--i)
-        {
-            while(x->next[i]!=nullptr&&Less(x->next[i],key,snapshot))
-            {
-                x=x->next[i];
-            }
-        }
-        Node* n=x->next[0];
-        if(n==nullptr||n->key!=key)return false;
-        if(type) *type = n->type;
-        if(n->type==kTypeDeletion)return false;
-        if (value) *value = n->value;
-        return true;
-    }
+    bool Find(const std::string& key, uint64_t snapshot,std::string* value, ValueType* type = nullptr) const;
     size_t Size() const { return count_; }
+    
 
-class Iterator
-{
-private:
-    const SkipList* list_;
-    Node* node_;
-public:
-    explicit Iterator(const SkipList* list):list_(list),node_(nullptr){}
-    bool Valid(){return node_ !=nullptr;}
-    void Next()
+    class Iterator
     {
-        node_=node_->next[0];
-    }
-    void SeekToFirst(){node_=list_->head_->next[0];}
+    private:
+        const SkipList* list_;
+        Node* node_;
+    public:
+        explicit Iterator(const SkipList* list):list_(list),node_(nullptr){}
+        bool Valid(){return node_ !=nullptr;}
+        void Next(){node_=node_->next[0];}
+        void SeekToFirst(){node_=list_->head_->next[0];}
 
-    void Seek(const std::string& key,uint64_t seq)  //跳到大于等于(key,seq)的第一个位置
-    {
-        Node* x = list_->head_;
-        for (int i = list_->level_ - 1; i >= 0; --i) 
+        void Seek(const std::string& key,uint64_t seq)  //跳到大于等于(key,seq)的第一个位置
         {
-            while (x->next[i] != nullptr && Less(x->next[i], key, seq)) 
+            Node* x = list_->head_;
+            for (int i = list_->level_ - 1; i >= 0; --i) 
             {
-                x = x->next[i];
+                while (x->next[i] != nullptr && Less(x->next[i], key, seq)) 
+                {
+                    x = x->next[i];
+                }
             }
+            node_ = x->next[0];
         }
-        node_ = x->next[0];
-    }
-    const std::string& key()   const {  return node_->key; }
-    const std::string& value() const {  return node_->value; }
-    uint64_t   seq()  const {  return node_->seq; }
-    ValueType  type() const {  return node_->type; }
-};
+        const std::string& key()   const {  return node_->key; }
+        const std::string& value() const {  return node_->value; }
+        uint64_t   seq()  const {  return node_->seq; }
+        ValueType  type() const {  return node_->type; }
+    };
     Iterator* NewIterator()const {return new Iterator(this);}
 };

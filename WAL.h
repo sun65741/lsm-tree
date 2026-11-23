@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <stdexcept>
+#include "slice.h"
 static const uint32_t CRCTable[256] = {
     0x00000000u, 0x77073096u, 0xEE0E612Cu, 0x990951BAu,
     0x076DC419u, 0x706AF48Fu, 0xE963A535u, 0x9E6495A3u,
@@ -74,78 +75,83 @@ static const uint32_t CRCTable[256] = {
     0xBDBDF21Cu, 0xCABAC28Au, 0x53B39330u, 0x24B4A3A6u,
     0xBAD03605u, 0xCDD70693u, 0x54DE5729u, 0x23D967BFu,
     0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u,
-    0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du
+    0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du};
+uint32_t CalculateCRC32(const char *data, size_t len);
+inline void EncodeFixed32(char *buf, uint32_t val)
+{
+    buf[0] = (val >> 24) & 0xff;
+    buf[1] = (val >> 16) & 0xff;
+    buf[2] = (val >> 8) & 0xff;
+    buf[3] = (val >> 0) & 0xff;
+}
+inline uint32_t DecodeFixed32(const char *buf)
+{
+    uint32_t t = (static_cast<uint32_t>(static_cast<unsigned char>(buf[0])) << 24) | (static_cast<uint32_t>(static_cast<unsigned char>(buf[1])) << 16) |
+                 (static_cast<uint32_t>(static_cast<unsigned char>(buf[2])) << 8) | (static_cast<uint32_t>(static_cast<unsigned char>(buf[3])) << 0);
+    return t;
+}
+inline void EncodeFixed64(char *buf, uint64_t val)
+{
+    for (int i = 0; i < 8; ++i)
+    {
+        buf[i] = (val >> (7 - i) * 8) & 0xff;
+    }
+}
+inline uint64_t DecodeFixed64(const char *buf)
+{
+    uint64_t t = 0x00000000;
+    for (int i = 7; i >= 0; --i)
+    {
+        t = t | static_cast<uint64_t>(static_cast<unsigned char>(buf[7 - i])) << 8 * i;
+    }
+    return t;
+}
+enum class ReadStatus
+{
+    Ok,
+    Eof,
+    Error
 };
-uint32_t CalculateCRC32(const char* data,size_t len)
+namespace wal_detail
 {
-    uint32_t crc=0xffffffff;
-    for(size_t i=0;i<len;++i)
+    struct FdGuard
     {
-        uint8_t byte=static_cast<uint8_t>(static_cast<unsigned char>(data[i]));
-        crc=(crc>>8)^(CRCTable[(byte^crc)&0xffu]);
-    }
-    return crc^0xffffffffu;
-}
-inline void EncodeFixed32(char* buf, uint32_t val)
-{
-    buf[0]=(val>>24)&0xff;
-    buf[1]=(val>>16)&0xff;
-    buf[2]=(val>>8)&0xff;
-    buf[3]=(val>>0)&0xff;
-}
-inline uint32_t DecodeFixed32(const char* buf)
-{
-    uint32_t t=(static_cast<uint32_t>(static_cast<unsigned char>(buf[0]))<<24)|(static_cast<uint32_t>(static_cast<unsigned char>(buf[1]))<<16)|
-    (static_cast<uint32_t>(static_cast<unsigned char>(buf[2]))<<8)|(static_cast<uint32_t>(static_cast<unsigned char>(buf[3]))<<0);
-    return t;
-}
-inline void EncodeFixed64(char* buf, uint64_t val)
-{
-    for(int i=0;i<8;++i)
-    {
-        buf[i]=(val>>(7-i)*8)&0xff;
-    }
-}
-inline uint64_t DecodeFixed64(const char* buf)
-{
-    uint64_t t=0x00000000;
-    for(int i=7;i>=0;--i)
-    {
-        t= t | static_cast<uint64_t>(static_cast<unsigned char>(buf[7-i]))<<8*i;
-    }
-    return t;
-}
-enum class ReadStatus { Ok, Eof, Error };
+        int fd = -1;
+        explicit FdGuard(int f = -1) : fd(f) {}
+        ~FdGuard()
+        {
+            if (fd >= 0)
+                ::close(fd);
+        }
+        FdGuard(const FdGuard &) = delete;
+        FdGuard &operator=(const FdGuard &) = delete;
+        int release()
+        {
+            int f = fd;
+            fd = -1;
+            return f;
+        }
+    };
+} // 简单的RAII 在replay中用于管理fd
 class WAL
 {
 private:
     std::string path_;
-    int         fd_ = -1;
-    bool        sync_;
+    int fd_ = -1;
+    bool sync_;
 
-    void CloseFd() {
-        if (fd_ >= 0) {
-            ::close(fd_);   // 注意：close 之后 fd_ 置 -1，返回值通常忽略
-            fd_ = -1;
-        }
-    }
-    void TruncateTo(std::streamoff off) const {
-        if (off < 0) return;
-        if (::truncate(path_.c_str(), static_cast<off_t>(off)) != 0) {
-            std::fprintf(stderr,
-                "[WAL][ERROR] truncate failed: path=%s, off=%lld, errno=%d (%s)\n",
-                path_.c_str(),
-                static_cast<long long>(off),
-                errno,
-                std::strerror(errno));
-        }
-    }
+    void CloseFd();
+    void TruncateTo(std::streamoff off) const;
     // write 可能短写，必须循环直到写完
-    static bool WriteAll(int fd, const char* p, size_t n) {
-        while (n > 0) {
+    static bool WriteAll(int fd, const char *p, size_t n)
+    {
+        while (n > 0)
+        {
             ssize_t w = ::write(fd, p, n);
-            if (w < 0) {
-                if (errno == EINTR) continue;   // 被信号打断，重试
+            if (w < 0)
+            {
+                if (errno == EINTR)
+                    continue; // 被信号打断，重试
                 return false;
             }
             p += w;
@@ -154,108 +160,80 @@ private:
         return true;
     }
     // read 可能短读，循环直到读满或 EOF
-    static ReadStatus ReadAll(int fd, char* p, size_t n, size_t* out_read)
+    static ReadStatus ReadAll(int fd, char *p, size_t n, size_t *out_read)
     {
         size_t total = 0;
-        while (total < n) {
+        while (total < n)
+        {
             ssize_t r = read(fd, p + total, n - total);
-            if (r < 0) {
-                if (errno == EINTR) continue;   // 信号打断，重试
+            if (r < 0)
+            {
+                if (errno == EINTR)
+                    continue; // 信号打断，重试
                 *out_read = total;
-                return ReadStatus::Error;       // 真错误
+                return ReadStatus::Error; // 真错误
             }
-            if (r == 0) {
+            if (r == 0)
+            {
                 *out_read = total;
-                return ReadStatus::Eof;         // 正常文件尾
+                return ReadStatus::Eof; // 正常文件尾
             }
             total += static_cast<size_t>(r);
         }
         *out_read = total;
-        return ReadStatus::Ok;                  // 读满
+        return ReadStatus::Ok; // 读满
     }
-    static bool ReadExact(int fd, char* p, size_t n) {
-    size_t got = 0;
-    return ReadAll(fd, p, n, &got) == ReadStatus::Ok && got == n;
+
+    static bool ReadExact(int fd, char *p, size_t n)
+    {
+        size_t got = 0;
+        return ReadAll(fd, p, n, &got) == ReadStatus::Ok && got == n;
     }
+
 public:
-    explicit WAL(const std::string& path,bool sync = true) : path_(path),sync_(sync)
+    explicit WAL(const std::string &path, bool sync = true) : path_(path), sync_(sync)
     {
         fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-        if (fd_ < 0) {
+        if (fd_ < 0)
+        {
             throw std::runtime_error("Failed to open WAL file " + path_ +
                                      ": " + std::strerror(errno));
         }
     }
 
-    ~WAL() { CloseFd(); }
-
-    WAL(const WAL&)            = delete;
-    WAL& operator=(const WAL&) = delete;
-
-    void Append(const std::string& key, const std::string& value, uint64_t seq,bool is_delete)
+    ~WAL()
     {
-       
-        //[type: 1B][klen: 4B][key][vlen: 4B][value][seq: 8B] [crc32: 4B]                     
-        constexpr uint32_t kMaxKeyLen   = 64 * 1024;
-        constexpr uint32_t kMaxValueLen = 64 * 1024 * 1024;
-        if (key.size()   > kMaxKeyLen)   throw std::runtime_error("WAL: key too large");
-        if (value.size() > kMaxValueLen) throw std::runtime_error("WAL: value too large");
-
-        uint8_t  type = is_delete ? 1 : 0;
-        uint32_t klen = static_cast<uint32_t>(key.size());
-        uint32_t vlen = static_cast<uint32_t>(value.size());
-
-        std::vector<char> buf;
-        buf.reserve(1 + 4 + klen + 4 + vlen + 4);
-        buf.push_back(static_cast<char>(type));
-
-        char tmp[4];
-        EncodeFixed32(tmp, klen);
-        buf.insert(buf.end(), tmp, tmp + 4);
-        buf.insert(buf.end(), key.begin(), key.end());
-
-        EncodeFixed32(tmp, vlen);
-        buf.insert(buf.end(), tmp, tmp + 4);
-        buf.insert(buf.end(), value.begin(), value.end());
-
-        char tmp8[8];
-        EncodeFixed64(tmp8,seq);
-        buf.insert(buf.end(), tmp8, tmp8 + 8);
-
-        EncodeFixed32(tmp, CalculateCRC32(buf.data(), buf.size()));
-        buf.insert(buf.end(), tmp, tmp + 4);
-
-        // 循环写完
-        if (!WriteAll(fd_, buf.data(), buf.size())) {
-            throw std::runtime_error("WAL write failed: " + path_ +
-                                     ": " + std::strerror(errno));
-        }
-
-        // 真正落盘
-        if (sync_&&::fdatasync(fd_) != 0) {
-            throw std::runtime_error("WAL fdatasync failed: " + path_ +
-                                     ": " + std::strerror(errno));
-        }
+        CloseFd();
     }
 
-    struct ReplayResult {
-        size_t         records_replayed = 0;
-        bool           stopped_on_error = false;
-        off_t last_good_off    = 0;
+    WAL(const WAL &) = delete;
+    WAL &operator=(const WAL &) = delete;
+
+    void Sync();
+
+    void Append(const std::string &key, const std::string &value, uint64_t seq, bool is_delete);
+
+    struct ReplayResult
+    {
+        size_t records_replayed = 0;
+        bool stopped_on_error = false;
+        off_t last_good_off = 0;
     };
 
-    template<typename MemTableType>
-    ReplayResult Replay(MemTableType* memtable)
+    template <typename MemTableType>
+    ReplayResult Replay(MemTableType *memtable)
     {
-        constexpr uint32_t kMaxKeyLen   = 64 * 1024;
+        constexpr uint32_t kMaxKeyLen = 64 * 1024;
         constexpr uint32_t kMaxValueLen = 64 * 1024 * 1024;
 
         CloseFd();
-        int rfd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
-        if (rfd < 0) {
+        wal_detail::FdGuard rfd_guard(::open(path_.c_str(), O_RDONLY | O_CLOEXEC));
+        if (rfd_guard.fd < 0)
+        {
             throw std::runtime_error("Failed to open WAL for replay: " + path_ +
                                      ": " + std::strerror(errno));
         }
+        int rfd = rfd_guard.fd;
 
         ReplayResult result;
         char header[1];
@@ -263,47 +241,81 @@ public:
         char buf8[8];
 
         // 用 lseek 记录位置
-        while (true) {
+        while (true)
+        {
             // 1. Type
             size_t got = 0;
             ReadStatus st = ReadAll(rfd, header, 1, &got);
-            if (st != ReadStatus::Ok) 
+            if (st != ReadStatus::Ok)
             {
-                if (st == ReadStatus::Eof && got == 0) break;   // 干净结束
-                result.stopped_on_error = true;                  // IO 错误 / 异常截断
+                if (st == ReadStatus::Eof && got == 0)
+                    break;                      // 干净结束
+                result.stopped_on_error = true; // IO 错误 / 异常截断
                 break;
             }
             uint8_t type = static_cast<uint8_t>(header[0]);
-            if (type != 0 && type != 1) { result.stopped_on_error = true; break; }
+            if (type != 0 && type != 1)
+            {
+                result.stopped_on_error = true;
+                break;
+            }
 
             // 2. KeyLen
-            if (!ReadExact(rfd, buf4, 4)) { result.stopped_on_error = true; break; }
+            if (!ReadExact(rfd, buf4, 4))
+            {
+                result.stopped_on_error = true;
+                break;
+            }
             uint32_t klen = DecodeFixed32(buf4);
-            if (klen > kMaxKeyLen) { result.stopped_on_error = true; break; }
+            if (klen > kMaxKeyLen)
+            {
+                result.stopped_on_error = true;
+                break;
+            }
 
             // 3. Key
             std::string key(klen, '\0');
-            if (klen > 0 && !ReadExact(rfd, &key[0], klen)) {
-                result.stopped_on_error = true; break;
+            if (klen > 0 && !ReadExact(rfd, &key[0], klen))
+            {
+                result.stopped_on_error = true;
+                break;
             }
 
             // 4. ValueLen
-            if (!ReadExact(rfd, buf4, 4)) { result.stopped_on_error = true; break; }
+            if (!ReadExact(rfd, buf4, 4))
+            {
+                result.stopped_on_error = true;
+                break;
+            }
             uint32_t vlen = DecodeFixed32(buf4);
-            if (vlen > kMaxValueLen) { result.stopped_on_error = true; break; }
+            if (vlen > kMaxValueLen)
+            {
+                result.stopped_on_error = true;
+                break;
+            }
 
             // 5. Value
             std::string value(vlen, '\0');
-            if (vlen > 0 && !ReadExact(rfd, &value[0], vlen)) {
-                result.stopped_on_error = true; break;
+            if (vlen > 0 && !ReadExact(rfd, &value[0], vlen))
+            {
+                result.stopped_on_error = true;
+                break;
             }
 
-            //6.seq
-            if(!ReadExact(rfd,buf8,8)){ result.stopped_on_error = true; break; }
+            // 6.seq
+            if (!ReadExact(rfd, buf8, 8))
+            {
+                result.stopped_on_error = true;
+                break;
+            }
             uint64_t seq = DecodeFixed64(buf8);
 
             // 7. CRC
-            if (!ReadExact(rfd, buf4, 4)) { result.stopped_on_error = true; break; }
+            if (!ReadExact(rfd, buf4, 4))
+            {
+                result.stopped_on_error = true;
+                break;
+            }
             uint32_t stored_crc = DecodeFixed32(buf4);
 
             // 8. 重算 CRC
@@ -316,201 +328,49 @@ public:
             EncodeFixed32(buf4, vlen);
             record.insert(record.end(), buf4, buf4 + 4);
             record.insert(record.end(), value.begin(), value.end());
-            EncodeFixed64(buf8,seq);
-            record.insert(record.end(),buf8,buf8+8);
+            EncodeFixed64(buf8, seq);
+            record.insert(record.end(), buf8, buf8 + 8);
 
-            if (CalculateCRC32(record.data(), record.size()) != stored_crc) {
+            if (CalculateCRC32(record.data(), record.size()) != stored_crc)
+            {
                 result.stopped_on_error = true;
                 break;
             }
 
             // 8. 应用到 MemTable
-            if (type == 1) memtable->Delete(key);
-            else           memtable->Put(key, value);
+            if (type == 1)
+                memtable->Delete(Slice(key), seq);
+            else
+                memtable->Put(Slice(key), Slice(value), seq);
 
             ++result.records_replayed;
             off_t pos = ::lseek(rfd, 0, SEEK_CUR);
             result.last_good_off = static_cast<std::streamoff>(pos);
         }
 
-        ::close(rfd);
-
         // ---------- 截断损坏尾部 ----------
-        if (result.stopped_on_error) {
-            if (result.last_good_off > 0) {
+        if (result.stopped_on_error)
+        {
+            if (result.last_good_off > 0)
+            {
                 TruncateTo(result.last_good_off);
-            } else {
+            }
+            else
+            {
                 std::fprintf(stderr,
-                    "[WAL][ERROR] first record corrupted, no valid prefix, "
-                    "file left untouched: path=%s\n", path_.c_str());
+                             "[WAL][ERROR] first record corrupted, no valid prefix, "
+                             "file left untouched: path=%s\n",
+                             path_.c_str());
             }
         }
+        
 
-        fd_ = open(path_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-        if (fd_ < 0) throw std::runtime_error("WAL reopen after replay failed: " + path_);
+        int new_fd_ = open(path_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (new_fd_ < 0)
+            throw std::runtime_error("WAL reopen after replay failed: " + path_);
+
+        fd_ = new_fd_;
 
         return result;
     }
 };
-/*class WAL
-{
-private:
-    std::string path_;
-    std::fstream file_;
-    void TruncateTo(std::streamoff off) const
-    {
-        if (off < 0) return;
-
-        if (::truncate(path_.c_str(), static_cast<off_t>(off)) != 0) {
-            std::fprintf(stderr,
-                "[WAL][ERROR] truncate failed: path=%s, off=%lld, errno=%d (%s)\n",
-                path_.c_str(),
-                static_cast<long long>(off),
-                errno,
-                std::strerror(errno));
-        }
-    }
-public:
-    explicit WAL(const std::string& path) : path_(path) 
-    {
-        // 追加模式打开，二进制
-        file_.open(path_, std::ios::binary | std::ios::app);
-        if (!file_.is_open()) 
-        {
-            throw std::runtime_error("Failed to open WAL file "+path_);
-        }
-    }
-    void Append(const std::string& key, const std::string& value, bool is_delete)
-    {
-        constexpr uint32_t kMaxKeyLen   = 64 * 1024;
-        constexpr uint32_t kMaxValueLen = 64 * 1024 * 1024;
-        if (key.size()   > kMaxKeyLen)  throw std::runtime_error("WAL: key too large");
-        if (value.size() > kMaxValueLen)    throw std::runtime_error("WAL: value too large");
-        // 记录格式: [Type: 1byte][KeyLen: 4bytes][Key][ValueLen: 4bytes][Value][CRC32: 4bytes]
-        uint8_t type=is_delete?1:0;
-        uint32_t klen=key.size();
-        uint32_t vlen=value.size();
-        std::vector<char> buf;
-        buf.reserve(1+4+klen+4+vlen+4);
-        buf.push_back(type);
-
-        char tmp[4];
-        EncodeFixed32(tmp,klen);
-        buf.insert(buf.end(),tmp,tmp+4);
-        buf.insert(buf.end(),key.begin(),key.end());    //klen key 
-
-        EncodeFixed32(tmp,vlen);
-        buf.insert(buf.end(),tmp,tmp+4);
-        buf.insert(buf.end(),value.begin(),value.end());    // vlen value
-
-        EncodeFixed32(tmp,CalculateCRC32(buf.data(),buf.size()));
-        buf.insert(buf.end(), tmp, tmp + 4);
-        file_.write(buf.data(),buf.size());
-        if (file_.fail()) throw std::runtime_error("WAL write failed");
-        file_.flush();
-        if (file_.fail()) throw std::runtime_error("WAL flush failed");
-    }
-    
-    struct ReplayResult 
-    {
-        size_t        records_replayed = 0;   // 成功重放的记录数
-        bool          stopped_on_error = false; // 是否因损坏/截断提前停止
-        std::streamoff last_good_pos   = 0;   // 最后一个完整记录的末尾偏移
-    };
-    template<typename MemTabletype>
-    ReplayResult Replay(MemTabletype* memtable)
-    {
-        constexpr uint32_t kMaxKeyLen   = 64 * 1024;        // 64KB
-        constexpr uint32_t kMaxValueLen = 64 * 1024 * 1024; // 64MB
-
-        file_.close();
-        file_.clear();
-        file_.open(path_, std::ios::binary | std::ios::in);
-        if (!file_.is_open())
-        throw std::runtime_error("Failed to open WAL for replay: " + path_);
-        ReplayResult result;
-        char header[1];
-        char buf4[4];
-
-        while(true)
-        {
-            std::streampos=file_.tellg();
-            //1.type
-            if(!file_.read(header,1))
-            {
-                if(file_.gcount()==0)break; //EOF normally break
-                result.stopped_on_error=true;
-                break;
-            }
-            uint8_t type=static_cast<uint8_t>(header[0]);
-            if(type!=0&&type!=1){result.stopped_on_error=true;   break;}
-
-            //2.klen
-            if(!file_.read(buf4,4)){result.stopped_on_error=true;   break;}
-            uint32_t klen=DecodeFixed32(buf4);
-            if(klen>kMaxKeyLen){result.stopped_on_error=true;   break;}
-
-            //3.key
-            std::string key(klen,'\0');
-            if(klen>0&&!file_.read(key.data(),klen)){result.stopped_on_error=true;   break;}
-
-            //4vlen
-            if(!file_.read(buf4,4)){result.stopped_on_error=true;   break;}
-            uint32_t vlen=DecodeFixed32(buf4);
-            if(vlen>kMaxValueLen){result.stopped_on_error=true;   break;}
-
-            //5.value
-            std::string value(vlen,'\0');
-            if(vlen>0&&!file_.read(value.data(),vlen)){result.stopped_on_error=true;   break;}
-
-            //6.CRC
-            if(!file_.read(buf4,4)){result.stopped_on_error=true;   break;}
-            uint32_t stored_crc=DecodeFixed32(buf4);
-
-            //重新构建算CRC的数据
-            std::vector<char> record;
-            record.reserve(1 + 4 + klen + 4 + vlen);
-            record.push_back(static_cast<char>(type));
-            EncodeFixed32(buf4, klen);
-            record.insert(record.end(), buf4, buf4 + 4);
-            record.insert(record.end(), key.begin(), key.end());
-            EncodeFixed32(buf4, vlen);
-            record.insert(record.end(), buf4, buf4 + 4);
-            record.insert(record.end(), value.begin(), value.end());
-
-            uint32_t calc_crc=CalculateCRC32(record.data(),record.size());
-            if (calc_crc != stored_crc) 
-            {
-            result.stopped_on_error = true;     // 内容损坏
-            break;
-            }
-
-            // 应用到 MemTable
-            if (type == 1) memtable->Delete(key);
-            else memtable->Put(key, value);
-        
-            ++result.records_replayed;
-            result.last_good_pos =const_cast<std::streamoff>(file_.tellg());    // 这条记录完整读完的末尾(下一条记录的起始位置)
-        }
-
-        file_.close();
-        file_.clear();
-        if (result.stopped_on_error) 
-        {
-            if (result.last_good_off > 0) {
-                // 正常情况：截到最后一个完整记录末尾
-                TruncateTo(result.last_good_off);
-            } else {
-                // 第一条记录就损坏，没有任何有效前缀
-                // 策略 A：不碰文件，报错让上层处理（当前选择）
-                std::fprintf(stderr,
-                    "[WAL][ERROR] first record corrupted, no valid prefix, "
-                    "file left untouched: path=%s\n",
-                    path_.c_str());
-                // 策略 B：如果确认整个文件都不可信，可以清空：
-                // TruncateTo(0);
-            }
-        }
-        return result;
-    }
-};*/
