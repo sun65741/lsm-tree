@@ -1,0 +1,12 @@
+# 编译产物 (可执行文件)
+test
+test_p0_asan
+test_sstable
+
+# 测试数据与目录
+testdb_wal/
+_t1/
+_t2/
+_t3/
+_t4/
+*.sst

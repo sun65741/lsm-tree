@@ -60,7 +60,7 @@ void WAL::Append(const std::string &key, const std::string &value, uint64_t seq,
     uint32_t vlen = static_cast<uint32_t>(value.size());
 
     std::vector<char> buf;
-    buf.reserve(1 + 4 + klen + 4 + vlen + 4);
+    buf.reserve(1 + 4 + klen + 4 + vlen + 4+8);
     buf.push_back(static_cast<char>(type));
 
     char tmp[4];
