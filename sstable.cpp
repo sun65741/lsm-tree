@@ -3,6 +3,7 @@
 void SSTableBuilder::Add(const std::string &key, uint64_t seq, const std::string &value, ValueType type)
 {
     if (finished_) throw std::runtime_error("Builder already finished");
+    max_seq_ = std::max(max_seq_, seq);
 
     //首先记录index
     IndexEntry entry;
@@ -11,7 +12,7 @@ void SSTableBuilder::Add(const std::string &key, uint64_t seq, const std::string
     index_.push_back(std::move(entry));
 
     //[type: 1B][klen: 4B][key][vlen: 4B][value][seq: 8B] [crc32: 4B]
-    std::vector<char> buf; 
+
     char buf4[4],buf8[8]; 
     uint8_t t = static_cast<uint8_t>(type);
     uint32_t klen = static_cast<uint32_t>(key.size());
@@ -44,7 +45,7 @@ void SSTableBuilder::Finish()
     uint64_t index_offset=current_offset;
 
     // 写 Index 块 格式：[klen(4B)][key][offset(8B)][CRC(4B)]
-    std::vector<char> buf;
+
     buf.reserve(20);
     char buf4[4],buf8[8];
 
@@ -57,7 +58,7 @@ void SSTableBuilder::Finish()
         buf.insert(buf.end(),buf8,buf8+8);
         EncodeFixed32(buf4,CalculateCRC32(buf.data(),buf.size()));
         buf.insert(buf.end(),buf4,buf4+4);
-        
+
         //写入文件
         WriteRaw(buf.data(),buf.size());
         buf.clear();
@@ -65,21 +66,33 @@ void SSTableBuilder::Finish()
 
     uint64_t index_size=current_offset-index_offset;
 
-    //footer    [index_offset(8B)][index_size(8B)][magic(8B)][CRC(4B)]
-    EncodeFixed64(buf8,index_offset);
-    buf.insert(buf.end(),buf8,buf8+8);
-    EncodeFixed64(buf8,index_size);
-    buf.insert(buf.end(),buf8,buf8+8);
-    uint64_t magic = 0x123456789ABCDEF0ULL; // 防呆魔数
+    //footer    [index_offset(8B)][index_size(8B)][max_seq(8B)][magic(8B)][CRC(4B)]
+    buf.clear();
+    EncodeFixed64(buf8, index_offset);
+    buf.insert(buf.end(), buf8, buf8 + 8);
+    EncodeFixed64(buf8, index_size);
+    buf.insert(buf.end(), buf8, buf8 + 8);
+    EncodeFixed64(buf8, max_seq_);
+    buf.insert(buf.end(), buf8, buf8 + 8);
+    uint64_t magic = 0x123456789ABCDEF0ULL; //防呆魔数
     EncodeFixed64(buf8, magic);
-    buf.insert(buf.end(),buf8,buf8+8);
-    EncodeFixed32(buf4,CalculateCRC32(buf.data(),buf.size()));
-    buf.insert(buf.end(),buf4,buf4+4);
+    buf.insert(buf.end(), buf8, buf8 + 8);
+
+
+    // 计算前 32 字节 (8+8+8+8) 的 CRC
+    EncodeFixed32(buf4, CalculateCRC32(buf.data(), buf.size()));
+    buf.insert(buf.end(), buf4, buf4 + 4);
+
     
-    WriteRaw(buf.data(),buf.size());
+    WriteRaw(buf.data(), buf.size());
 
     fsync(fd_); //确保落盘
-    finished_=true;
+    rename((path_+".tmp").c_str(),path_.c_str());
+    close(fd_);
+    int dfd = ::open(dir_sst_path_.c_str(), O_RDONLY | O_DIRECTORY);
+    fsync(dfd);     //!!!!这里fsync都未检查抛异常
+    close(dfd);
+    finished_ = true;
 
 }
 
@@ -135,23 +148,26 @@ SSTableReader::SSTableReader(const std::string &path):path_(path)
         throw std::runtime_error("Failed to open SSTable: " + path_ + " : " + std::strerror(errno));
     }
 
-    //read footer(last 28B)
-    char footer[28];
+    //read footer(last 36B)
+    char footer[36];
     off_t file_size=lseek(fd_,0,SEEK_END);
-    if(file_size<28||pread(fd_,footer,28,file_size-28)!=28)
+    if(file_size<36||pread(fd_,footer,36,file_size-36)!=36)
     {
         ::close(fd_);
         throw std::runtime_error("Failed to read Footer or file too small: " + path_);
     }
+
+    uint32_t store_footer_crc = DecodeFixed32(footer + 32);
+
     //CRC 验证footer
-    uint32_t store_footer_crc=DecodeFixed32(footer+24);
-    if(CalculateCRC32(footer,24)!=store_footer_crc)
+    //uint32_t store_footer_crc=DecodeFixed32(footer+32);
+    if(CalculateCRC32(footer,32)!=store_footer_crc)
     {
         ::close(fd_);
         throw std::runtime_error("footer CRC error: "+path_);
     }
     // 验证 Magic
-    uint64_t magic = DecodeFixed64(footer + 16);
+    uint64_t magic = DecodeFixed64(footer + 24);
     if (magic != 0x123456789ABCDEF0ULL) 
     {
         ::close(fd_);
@@ -160,6 +176,7 @@ SSTableReader::SSTableReader(const std::string &path):path_(path)
 
     index_offset = DecodeFixed64(footer);
     index_size = DecodeFixed64(footer + 8);
+    max_seq_ = DecodeFixed64(footer + 16);
 
     //读取index加载入内存
     std::vector<char> index_buf(index_size);
@@ -196,7 +213,7 @@ SSTableReader::SSTableReader(const std::string &path):path_(path)
     }
 }
 
-bool SSTableReader::Get(const std::string &key, uint64_t snapshot, std::string *value, ValueType *type)
+bool SSTableReader::Get(const std::string &key, uint64_t snapshot, std::string *value, ValueType *type) const
 {
     int offset=FindIndexOffset(key);
     if (offset == -1) return false;

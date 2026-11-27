@@ -8,8 +8,11 @@
 #include <cstring>
 #include <cerrno>
 #include<thread>
+#include <dirent.h>
+#include <algorithm>
 #include "memtable.h"
 #include "WAL.h"
+#include "sstable.h"
 static bool MakeDir(const std::string &p)
 {
     if (::mkdir(p.c_str(), 0755) == 0)
@@ -78,13 +81,33 @@ public:
         }
     }
 
-private:
-    bool RecoverLocked();
-    std::string WalPath() const { return opt_.db_path + "/000001.log"; }
+    uint64_t GetLastSeq() const { return last_seq_; }
 
+private:
     Options opt_;
     std::unique_ptr<WAL> wal_;
     std::unique_ptr<MemTable> mem_;
-    std::mutex mu_;
-    uint64_t last_seq_;
+    mutable std::mutex mu_;
+    uint64_t last_seq_=0;
+
+    std::vector<std::unique_ptr<SSTableReader>> sstables_;
+
+    uint64_t next_sst_number_ = 1; // SSTable 编号池
+    uint64_t next_wal_number_ = 1; // WAL 编号池
+    
+    // 记录当前正在写入的活跃 WAL 的路径
+    std::string active_wal_path_; 
+    bool FlushMemTable(); 
+    bool RecoverLocked();
+    std::string MakeFileName(uint64_t num, const char* suffix) const 
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%s/%06llu.%s", opt_.db_path.c_str(), num, suffix);
+        return std::string(buf);
+    }
+    
+    std::string SSTPath(uint64_t num) const { return MakeFileName(num, "sst"); }
+    std::string WalPath(uint64_t num) const { return MakeFileName(num, "log"); }
+
+   
 };

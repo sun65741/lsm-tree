@@ -209,6 +209,8 @@ public:
     WAL(const WAL &) = delete;
     WAL &operator=(const WAL &) = delete;
 
+    const std::string& Path() const { return path_; }
+
     void Sync();
 
     void Append(const std::string &key, const std::string &value, uint64_t seq, bool is_delete);
@@ -221,7 +223,7 @@ public:
     };
 
     template <typename MemTableType>
-    ReplayResult Replay(MemTableType *memtable)
+    ReplayResult Replay(MemTableType *memtable,uint64_t snapshot_max_seq)
     {
         constexpr uint32_t kMaxKeyLen = 64 * 1024;
         constexpr uint32_t kMaxValueLen = 64 * 1024 * 1024;
@@ -338,10 +340,11 @@ public:
             }
 
             // 8. 应用到 MemTable
-            if (type == 1)
-                memtable->Delete(Slice(key), seq);
-            else
-                memtable->Put(Slice(key), Slice(value), seq);
+            if (seq > snapshot_max_seq) { 
+                if (type == 0) memtable->Delete(Slice(key), seq);
+                else           memtable->Put(Slice(key), Slice(value), seq);
+            }
+
 
             ++result.records_replayed;
             off_t pos = ::lseek(rfd, 0, SEEK_CUR);

@@ -19,10 +19,10 @@ uint64_t MemTable::Put(const Slice &key, const Slice &value, uint64_t seq)
 
     return AddEntry(key, value, seq);
 }
-bool MemTable::Get(const Slice &key, uint64_t snapshot, std::string *value) const
+bool MemTable::Get(const Slice &key, uint64_t snapshot, std::string *value, ValueType* type) const
 {
     std::lock_guard<std::mutex> lk(mu_);
-    return table_.Find(key.data(), snapshot, value);
+    return table_.Find(key.data(), snapshot, value,type);
 }
 uint64_t MemTable::Delete(const Slice &key, uint64_t seq)
 {

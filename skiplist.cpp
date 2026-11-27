@@ -49,12 +49,13 @@ bool SkipList::Find(const std::string &key, uint64_t snapshot, std::string *valu
         }
     }
     Node *n = x->next[0];
-    if (n == nullptr || n->key != key)
+    if (n == nullptr || n->key != key || n->seq>snapshot)
         return false;
-    if (type)
-        *type = n->type;
     if (n->type == kTypeDeletion)
+    {
+        *type=kTypeDeletion;
         return false;
+    }
     if (value)
         *value = n->value;
     return true;

@@ -55,7 +55,7 @@ void WAL::Append(const std::string &key, const std::string &value, uint64_t seq,
     if (value.size() > kMaxValueLen)
         throw std::runtime_error("WAL: value too large");
 
-    uint8_t type = is_delete ? 1 : 0;
+    uint8_t type = is_delete ? 0 : 1;
     uint32_t klen = static_cast<uint32_t>(key.size());
     uint32_t vlen = static_cast<uint32_t>(value.size());
 
