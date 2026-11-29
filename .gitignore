@@ -1,13 +1,37 @@
-# 编译产物 (可执行文件)
-test
+# ---- 编译产物（可执行文件）----
+test_io
+test_io_asan
+test_p0
 test_p0_asan
 test_sstable
+test_db
+memtable
+*.o
+*.d
+*.a
+*.so
+*.out
 
-# 测试数据与目录
-testdb_wal/
+# ---- 运行期数据（测试会自动生成）----
 _t1/
 _t2/
 _t3/
 _t4/
+test_db_flush/
+testdb*/
 *.sst
 *.log
+*.tmp
+MANIFEST
+MANIFEST.tmp
+
+# ---- 编辑器 / 系统 ----
+# 只保留共享的调试与构建配置，其余 IDE 文件不上传
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
