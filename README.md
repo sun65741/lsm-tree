@@ -4,12 +4,6 @@
 用 C++17 编写，约 1900 行。目标不是做一个能上线的数据库，而是把 **"顺序写 + 分层存储 + 崩溃一致性"**
 这条链路完整走通，并把每个设计决策的代价讲清楚。
 
-- 语言 / 构建：C++17，GNU Make，Linux 下开发与测试（依赖 `pread`、`fdatasync`、`fsync(dir)`、`rename` 语义；macOS 未验证）
-- 数据模型：`std::string` key/value，支持二进制（含 `\0`），支持多版本与墓碑删除
-- 一致性：单进程、单写者；所有写先在 WAL 落盘，再进内存表
-
----
-
 ## 1. 功能与边界
 
 | 已实现 | 说明 |
@@ -23,8 +17,8 @@
 | 崩溃恢复 | 孤儿文件清理、过期 WAL 删除、WAL 重放、seq 恢复、WAL 重建 |
 | 并发 | 8 线程并发写已测（全局锁串行化） |
 
-**明确没有做**（也是面试时应该主动说的短板）：Compaction、Bloom Filter、Block Cache、迭代器/范围扫描、
-WriteBatch、对外快照 API、文件锁、多进程支持。详见 [第 9 节](#9-已知限制)。
+**明确没有做**：Compaction、Bloom Filter、Block Cache、迭代器/范围扫描、
+WriteBatch、对外快照 API、文件锁、多进程支持。
 
 ---
 
@@ -178,54 +172,14 @@ magic 防止把其它文件误当 SSTable；Footer CRC 防止 `index_offset` 被
 ├── slice.h                  # 轻量 Slice（不拥有内存）
 ├── test_io.cpp              # 主测试套件（7 组）
 ├── test_p0.cc               # 崩溃注入 + 并发测试
-├── test_sstable.cc          # 早期阶段性测试（接口已变化，暂不参与构建）
-├── test_db.cc               # 早期阶段性测试（手动跑，含 sleep 等待）
 ├── .github/workflows/build.yml  # CI：编译并运行 test_io / test_p0
 ├── makefile                 # test_io / test_p0 / test / asan / clean
 ├── LICENSE                  # MIT
 └── README.md
 ```
 
----
 
-## 7. 构建与测试
-
-```bash
-# 1) 主测试套件：SSTable/MemTable 四态、DB 基本读写、边界值、跨 flush、重启一致性、随机重启
-make test_io && ./test_io
-
-# 2) 崩溃注入 + 8 线程并发
-make test_p0 && ./test_p0
-
-# 3) 一条命令跑完上面两个
-make test
-
-# 4) ASan/UBSan 版本
-make asan && ./test_io_asan
-
-# 5) 清理
-make clean
-```
-
-> 说明：`test_sstable.cc` / `test_db.cc` 是最早阶段写的，接口（`SSTableBuilder` 构造参数、
-> `LookupResult` 返回值）已经变化，暂未适配，因此不在 `make test` 覆盖范围内。
-
-测试覆盖点：
-
-| 测试 | 覆盖内容 |
-| --- | --- |
-| `TestSSTableLookupStates` | Found / NotFound / Deleted / TooNew 四态、同 key 多版本、快照边界 |
-| `TestMemTableLookupStates` | MemTable 侧同样的四态语义 |
-| `TestDBBasic` | 覆盖写、删除、删除后复活、重复删除 |
-| `TestDBBoundary` | 空 value、1 字节 key、1KB key、1MB value、含 `\0` 的二进制 key/value |
-| `TestDBFlushBoundary` | `write_buffer=2KB` 强制多次 flush，跨层覆盖与删除，重启后仍生效 |
-| `TestDBReopen` | 正常关闭后重开的数据一致性 |
-| `TestDBRandomRestart` | 3000 次随机读写 + 随机重启，最终状态与内存 map 比对 |
-| `test_p0` | 首记录篡改拒绝启动、尾部截断恢复、`sync_wal=false` 下析构兜底、8 线程并发 |
-
----
-
-## 8. 接口
+## 7. 接口
 
 ```cpp
 DB::Options opt;
@@ -241,7 +195,7 @@ db->Delete("k");
 delete db;                           // 析构时 Sync WAL
 ```
 
-语义说明（面试常被追问）：
+语义说明）：
 
 - `Get` 返回 `false` 表示"不存在 **或** 已删除"，当前无法区分；要区分需要引入 `Status`。
 - `Put` 在 flush 失败时返回 `false`，但这条记录其实已经写进 WAL——属于"部分成功"，调用方重试是幂等的。
@@ -249,9 +203,7 @@ delete db;                           // 析构时 Sync WAL
 
 ---
 
-## 9. 已知限制
-
-按"会被面试官追问"的顺序排列：
+## 8. 已知限制
 
 1. **没有 Compaction**：文件数随写入线性增长，读放大 O(文件数)，旧版本与墓碑永不回收（空间放大）。
 2. **没有 Bloom Filter**：查一个不存在的 key 也要挨个文件二分。
@@ -263,44 +215,5 @@ delete db;                           // 析构时 Sync WAL
 8. **无 LOCK 文件**：两个进程同时打开同一目录会互相破坏。
 9. **无 Iterator/Scan、WriteBatch、对外快照 API**。
 10. **错误处理是 bool + 异常混用**，没有统一 `Status`。
-
 ---
 
-## 10. Roadmap
-
-- [ ] Compaction：先 size-tiered（清理墓碑、控制文件数），再升级到 leveled（L0 → L1..Ln）
-- [ ] Bloom Filter：每个 SST 一个 filter block，10 bit/key
-- [ ] Block 化 SSTable + LRU Block Cache：索引从"每条记录"降到"每 4KB 一块"，点查 pread 从 7 次降到 2 次
-- [ ] 后台 flush + 双 MemTable（`mem_` / `imm_`），把 flush 移出写锁
-- [ ] `LOCK` 文件（`flock`）防多进程
-- [ ] `Iterator` / 多路归并 / `WriteBatch` / 快照 API
-- [ ] `bench.cc`：多线程 Put/Get、P50/P99、读放大与写放大
-- [ ] 把 `bool` 换成 `Status`，CRC 损坏向上报错
-- [ ] 崩溃测试脚本：`fork` 子进程 + 随机时刻 `SIGKILL`，父进程反复 Open 校验前缀
-
----
-
-## 11. 设计取舍（FAQ）
-
-**Q：为什么重放后要新建一个 WAL，而不是继续往旧文件 append？**
-旧 WAL 尾部可能已被截断，中间留下空洞；继续 append 会写出结构不连续的文件。新建文件还能让
-`log_number` 单调推进，从而整体删除旧文件，并保证重放出的数据一次性落盘。
-
-**Q：为什么 flush 的提交点是 MANIFEST，而不是"rename 成功"？**
-rename 只保证文件可见，不能表达"这个 SST 是否已被计入数据库状态"。崩溃可能发生在 rename 之后、
-MANIFEST 写入之前，此时文件存在但数据仍应由 WAL 负责。把"哪些 SST 有效"收敛到 MANIFEST，
-才能让恢复逻辑只依赖一个原子提交。
-
-**Q：为什么索引放在文件尾部、且加载时全量读进内存？**
-实现最简单、二分最快，适合当前"小数据量 + 快速验证"的目标。代价是内存 O(记录数)，已在 Roadmap
-里用"块 + 稀疏索引 + Block Cache"替换。
-
-**Q：为什么用大端编码，而 LevelDB 用小端？**
-纯粹为了 hexdump 可读、与网络字节序一致；同机读写没有性能差异。崩溃恢复不依赖端序——CRC 覆盖的
-就是落到盘上的字节。
-
----
-
-## 12. 许可证
-
-MIT，见 [LICENSE](LICENSE)。
