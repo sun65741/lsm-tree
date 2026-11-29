@@ -26,6 +26,10 @@ public:
     }
     ~SSTableBuilder(){
         if (fd_ >= 0) ::close(fd_);
+        if (!finished_ ) 
+        {
+            ::unlink((path_+std::string(".tmp")).c_str());
+        }
     }
     //按照key递增添加到文件
     void Add(const std::string& key,uint64_t seq,const std::string& value,ValueType type);
@@ -50,7 +54,7 @@ public:
     ~SSTableReader(){
         if (fd_ >= 0) ::close(fd_);
     }
-    bool Get(const std::string& key, uint64_t snapshot, std::string* value, ValueType* type = nullptr) const;
+    LookupResult Get(const std::string& key, uint64_t snapshot, std::string* value, ValueType* type = nullptr) const;
     uint64_t MaxSeq() const { return max_seq_; }
 private:
 
@@ -60,5 +64,5 @@ private:
     uint64_t index_offset;
     uint64_t index_size;
     std::vector<IndexEntry> index_; // 启动时从文件尾部加载进内存
-    int FindIndexOffset(const std::string& key) const;
+    int64_t FindIndexOffset(const std::string& key) const;
 };

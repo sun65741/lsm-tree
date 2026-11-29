@@ -25,6 +25,10 @@ void SkipList::Insert(const std::string &key, uint64_t seq, ValueType type, cons
         }
         p[i] = x;
     }
+    Node* dup = x->next[0];
+    if (dup != nullptr && CompareKeySeq(dup->key,dup->seq, key, seq)==0) {
+        return;                
+    }
     int height = RandomHeight();
     Node *n = new Node(key, seq, type, value);
     n->next.assign(height, nullptr);
@@ -38,25 +42,34 @@ void SkipList::Insert(const std::string &key, uint64_t seq, ValueType type, cons
 }
 // 查找：返回 key 对应、且 seq <= snapshot
 // 命中墓碑时返回 false
-bool SkipList::Find(const std::string &key, uint64_t snapshot, std::string *value, ValueType *type ) const
+LookupResult SkipList::Find(const std::string &key, uint64_t snapshot, std::string *value, ValueType *type ) const
 {
     Node *x = head_;
     for (int i = level_ - 1; i >= 0; --i)
     {
-        while (x->next[i] != nullptr && Less(x->next[i], key, snapshot))
+        while (x->next[i] != nullptr && Less(x->next[i], key, UINT64_MAX))
         {
             x = x->next[i];
         }
     }
-    Node *n = x->next[0];
-    if (n == nullptr || n->key != key || n->seq>snapshot)
-        return false;
-    if (n->type == kTypeDeletion)
+    x = x->next[0];
+
+    bool seen_key = false;                          
+    while (x != nullptr && x->key == key) 
     {
-        *type=kTypeDeletion;
-        return false;
+        seen_key = true;
+        if (x->seq <= snapshot) 
+        {                   // 找到 ≤ snapshot 的版本
+            if (type) *type = x->type;
+            if (x->type == kTypeDeletion) return LookupResult::kDeleted;
+            if (value) *value = x->value;
+            return LookupResult::kFound;
+        }
+        x = x->next[0];                             // seq > snapshot，继续看更旧的
     }
-    if (value)
-        *value = n->value;
-    return true;
+
+
+    if (seen_key) return LookupResult::kTooNew;     //  见过 key 但都太新
+    return LookupResult::kNotFound; 
+
 }

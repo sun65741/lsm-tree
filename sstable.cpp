@@ -1,4 +1,6 @@
 #include "sstable.h"
+#include "manifest.h"
+#include <sys/stat.h>
 
 void SSTableBuilder::Add(const std::string &key, uint64_t seq, const std::string &value, ValueType type)
 {
@@ -14,6 +16,7 @@ void SSTableBuilder::Add(const std::string &key, uint64_t seq, const std::string
     //[type: 1B][klen: 4B][key][vlen: 4B][value][seq: 8B] [crc32: 4B]
 
     char buf4[4],buf8[8]; 
+    buf.clear();
     uint8_t t = static_cast<uint8_t>(type);
     uint32_t klen = static_cast<uint32_t>(key.size());
     uint32_t vlen = static_cast<uint32_t>(value.size());
@@ -47,6 +50,7 @@ void SSTableBuilder::Finish()
     // 写 Index 块 格式：[klen(4B)][key][offset(8B)][CRC(4B)]
 
     buf.reserve(20);
+    buf.clear();
     char buf4[4],buf8[8];
 
     for(const auto& entry:index_)
@@ -86,14 +90,36 @@ void SSTableBuilder::Finish()
     
     WriteRaw(buf.data(), buf.size());
 
-    fsync(fd_); //确保落盘
-    rename((path_+".tmp").c_str(),path_.c_str());
-    close(fd_);
-    int dfd = ::open(dir_sst_path_.c_str(), O_RDONLY | O_DIRECTORY);
-    fsync(dfd);     //!!!!这里fsync都未检查抛异常
-    close(dfd);
-    finished_ = true;
+    if (::fsync(fd_) != 0) 
+    {
+        int e = errno;
+        ::close(fd_); fd_ = -1;
+        throw std::runtime_error("SSTable fsync failed: " + path_ +".tmp" +
+                                 ": " + std::strerror(e));
+    }
+    if (::close(fd_) != 0) 
+    {
+        fd_ = -1;
+        throw std::runtime_error("SSTable close failed: " + path_ +".tmp"+
+                                 ": " + std::strerror(errno));
+    }
+    fd_ = -1;
+    if (rename((path_+".tmp").c_str(),path_.c_str()) != 0) 
+    {
+        throw std::runtime_error("SSTable rename failed: " + path_ +".tmp" +
+                                 " -> " + path_ + ": " + std::strerror(errno));
+    }
 
+    std::string err;
+    if(!FsyncDir(dir_sst_path_,&err))
+    {
+        // 此时 rename 已成功但目录项未保证落盘。
+        // 崩溃后可能：文件存在（正常）或不存在（下次启动 MANIFEST 无记录则视为孤儿）。
+        // 无论哪种情况都不会破坏一致性，所以直接抛出即可。
+        throw std::runtime_error("SSTable fsync dir failed: " + err);
+    }
+
+    finished_ = true;
 }
 
 void SSTableBuilder::WriteRaw(const char *data, size_t size)
@@ -114,8 +140,9 @@ void SSTableBuilder::WriteRaw(const char *data, size_t size)
     current_offset+=size;
 }
 
-int SSTableReader::FindIndexOffset(const std::string& key) const 
+int64_t SSTableReader::FindIndexOffset(const std::string& key) const 
 {
+    if (index_.empty()) return -1;
     int left = 0, right = index_.size() - 1;
     while (left <= right) {
         int mid = left + (right - left) / 2;
@@ -205,21 +232,28 @@ SSTableReader::SSTableReader(const std::string &path):path_(path)
 
         if(CalculateCRC32(index_buf.data()+entry_start,4+klen+8)!=crc)
         {
-            std::fprintf(stderr, "[SSTable] Index CRC mismatch for key: %s\n", key.c_str());
-            continue; // 或者直接抛异常
+            close(fd_);
+            throw std::runtime_error("SSTable index CRC mismatch: " + path_ +" key=" + key);
         }
 
         index_.push_back({std::move(key),offset});
     }
+
+    if (index_.empty() && index_size > 0) 
+    {
+        close(fd_);
+        throw std::runtime_error("SSTable index empty but index_size>0: " + path_);
+    }
 }
 
-bool SSTableReader::Get(const std::string &key, uint64_t snapshot, std::string *value, ValueType *type) const
+LookupResult SSTableReader::Get(const std::string &key, uint64_t snapshot, std::string *value, ValueType *type) const
 {
-    int offset=FindIndexOffset(key);
-    if (offset == -1) return false;
+    int64_t offset=FindIndexOffset(key);
+    if (offset == -1) return LookupResult::kNotFound;
 
     off_t current_pos=offset;
     std::vector<char> record_buf;
+    bool saw_too_new = false;
     while(current_pos<(off_t)index_offset)
     {
         //[type: 1B][klen: 4B][key][vlen: 4B][value][seq: 8B] [crc32: 4B]
@@ -273,15 +307,17 @@ bool SSTableReader::Get(const std::string &key, uint64_t snapshot, std::string *
             if (seq <= snapshot) 
             {
                 if (type) *type = static_cast<ValueType>(t);
-                if (static_cast<ValueType>(t) == kTypeDeletion) return false; // 墓碑
+                if (static_cast<ValueType>(t) == kTypeDeletion) return LookupResult::kDeleted; // 墓碑
                 if (value) *value = read_value;
-                return true;
+                return LookupResult::kFound;
             }
+            saw_too_new = true;
+            continue;
         } 
         else if (read_key > key) 
         {
             break; // 越过了要找的 key
         }
     }
-    return false;
+    return saw_too_new? LookupResult::kTooNew:LookupResult::kNotFound;
 }

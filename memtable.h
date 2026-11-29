@@ -1,3 +1,4 @@
+#pragma once
 #include <cstdint>
 #include <string>
 #include <mutex>
@@ -23,7 +24,7 @@ public:
 
     uint64_t Put(const Slice& key, const Slice& value,uint64_t seq);
 
-    bool Get(const Slice& key,uint64_t snapshot,std::string* value,ValueType *type)const;
+    LookupResult Get(const Slice& key,uint64_t snapshot,std::string* value,ValueType *type)const;
 
     uint64_t Delete(const Slice& key,uint64_t seq);
 

@@ -7,12 +7,15 @@
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+#include <set>
 #include<thread>
 #include <dirent.h>
 #include <algorithm>
 #include "memtable.h"
 #include "WAL.h"
 #include "sstable.h"
+#include "manifest.h"
+
 static bool MakeDir(const std::string &p)
 {
     if (::mkdir(p.c_str(), 0755) == 0)
@@ -94,9 +97,25 @@ private:
 
     uint64_t next_sst_number_ = 1; // SSTable 编号池
     uint64_t next_wal_number_ = 1; // WAL 编号池
-    
-    // 记录当前正在写入的活跃 WAL 的路径
-    std::string active_wal_path_; 
+                       
+    std::string active_wal_path_;           // 记录当前正在写入的活跃 WAL 的路径
+
+    ManifestState manifest_state_;          // MANIFEST 的内存镜像
+    uint64_t current_wal_number_ = 0;       // 当前 active WAL 的编号（log_number 用它推进）
+    bool flush_failed_ = false;             // flush 失败后拒绝后续写（阶段一保守策略）
+
+    static uint64_t ParseFileNum(const std::string& name)  // 从 "000005.sst" 提 5
+    {
+        char* end = nullptr;
+        errno = 0;
+        unsigned long long n = std::strtoull(name.c_str(), &end, 10);
+        if (errno == 0 && end != name.c_str() && *end == '.') 
+        {
+            return static_cast<uint64_t>(n);
+        }
+        return 0;
+    }
+
     bool FlushMemTable(); 
     bool RecoverLocked();
     std::string MakeFileName(uint64_t num, const char* suffix) const 

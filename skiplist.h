@@ -8,6 +8,8 @@ enum ValueType {
     kTypeDeletion = 0,  // 墓碑：标记删除
     kTypeValue    = 1,  // 正常值
 };
+enum class LookupResult { kFound, kNotFound, kDeleted, kTooNew };   
+//找到了seq ≤ snapshot 的可见版本  该 SST没有此key   找到了seq ≤ snapshot的墓碑   该SST有此key，但所有版本都>snapshot
 struct Node
 {
     std::string key;
@@ -60,7 +62,7 @@ public:
     void Insert(const std::string& key, uint64_t seq, ValueType type,const std::string& value);
     // 查找：返回 key 对应、且 seq <= snapshot
     // 命中墓碑时返回 false
-    bool Find(const std::string& key, uint64_t snapshot,std::string* value, ValueType* type = nullptr) const;
+    LookupResult Find(const std::string& key, uint64_t snapshot,std::string* value, ValueType* type = nullptr) const;
     size_t Size() const { return count_; }
     
 
